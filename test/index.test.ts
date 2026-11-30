@@ -1,7 +1,7 @@
 import { constants } from 'node:buffer'
 import { runInNewContext } from 'node:vm'
 import { expect, vi, test as vitestTest } from 'vitest'
-import type { Stringify, StringifyOptions } from '../src/index.ts'
+import type { Stringify, StringifyFunction, StringifyOptions } from '../src/index.ts'
 import { stringify } from '../src/index.ts'
 
 type TestCallback = (assert: TestAssertions) => void
@@ -1944,6 +1944,7 @@ for (const name of ['Float16Array', 'Float32Array', 'Float64Array']) {
 	test(`${name} serializes non-finite values`, { skip: floatArray === undefined }, (assert) => {
 		const typedArray = floatArray!
 		const strict = stringify.configure({ strict: true })
+		const safeStrict = stringify.configure({ safe: true, strict: true })
 		for (const space of [undefined, 2]) {
 			for (const number of [NaN, Infinity, -Infinity]) {
 				for (const values of [
@@ -1955,6 +1956,18 @@ for (const name of ['Float16Array', 'Float32Array', 'Float64Array']) {
 					assert.throws(() => strict(value, JSON_NULL, space), {
 						message: `Object can not safely be stringified. Received type number (${number})`,
 					})
+					// Safe mode reports strict failures at their typed-array indices.
+					const metrics: Record<number, number | string> = {}
+					for (const [index, entry] of values.entries()) {
+						metrics[index] = Number.isFinite(entry)
+							? entry
+							: `Error: Stringification failed (Object can not safely be stringified. Received type number (${entry}))`
+					}
+
+					assert.equal(
+						safeStrict(value, JSON_NULL, space),
+						JSON.stringify({ metrics }, JSON_NULL, space),
+					)
 				}
 			}
 
@@ -2025,6 +2038,272 @@ test('integer and bigint typed arrays retain their formatting', (assert) => {
 
 	assert.end()
 })
+
+const bigintArrayConstructors: Array<{ from: (values: ArrayLike<bigint>) => ArrayLike<bigint> }> = [
+	BigInt64Array,
+	BigUint64Array,
+]
+
+function getStrictBigIntMessage(value: bigint): string {
+	return `Error: Stringification failed (Object can not safely be stringified. Received type bigint (${value}))`
+}
+
+// Builds every combination of the supplied option values.
+function getCombinations<T extends Record<string, readonly unknown[]>>(
+	dimensions: T,
+): Array<{ [K in keyof T]: T[K][number] }> {
+	let combinations: Array<Record<string, unknown>> = [{}]
+	for (const [key, values] of Object.entries(dimensions)) {
+		combinations = combinations.flatMap((combination) =>
+			values.map((value) => ({ ...combination, [key]: value })),
+		)
+	}
+
+	return combinations as Array<{ [K in keyof T]: T[K][number] }>
+}
+
+test('bigint typed arrays apply the configured bigint policy', (assert) => {
+	const cases = getCombinations({
+		bigintArray: bigintArrayConstructors,
+		safe: [false, true],
+		space: [undefined, 2],
+		values: [[], [0n], [1n, 2n]],
+	})
+	for (const { bigintArray, safe, space, values } of cases) {
+		const value = bigintArray.from(values)
+		const omit = stringify.configure({ bigint: false, safe })
+		assert.equal(omit(value, JSON_NULL, space), '{}')
+		assert.equal(
+			omit({ nested: value }, JSON_NULL, space),
+			JSON.stringify({ nested: {} }, JSON_NULL, space),
+		)
+
+		// Strict mode disables bigint by default, so each entry fails.
+		const failures: Record<number, string> = {}
+		for (const [index, entry] of values.entries()) {
+			failures[index] = getStrictBigIntMessage(entry)
+		}
+
+		for (const bigint of [undefined, false]) {
+			const strict = stringify.configure({ bigint, safe, strict: true })
+			if (safe || values.length === 0) {
+				assert.equal(strict(value, JSON_NULL, space), JSON.stringify(failures, JSON_NULL, space))
+				assert.equal(
+					strict({ nested: value }, JSON_NULL, space),
+					JSON.stringify({ nested: failures }, JSON_NULL, space),
+				)
+			} else {
+				assert.throws(() => strict(value, JSON_NULL, space), {
+					message: `Object can not safely be stringified. Received type bigint (${values[0]})`,
+				})
+			}
+		}
+
+		for (const bigint of [true, 'string'] as const) {
+			const strict = stringify.configure({ bigint, safe, strict: true })
+			const expected = Object.fromEntries(
+				values.map((entry, index) => [index, bigint === 'string' ? String(entry) : Number(entry)]),
+			)
+			assert.equal(strict(value, JSON_NULL, space), JSON.stringify(expected, JSON_NULL, space))
+		}
+	}
+
+	assert.end()
+})
+
+test('omitted bigint typed array entries preserve property order and breadth', (assert) => {
+	const descending = (left: string, right: string) => right.localeCompare(left)
+	const cases = getCombinations({
+		bigintArray: bigintArrayConstructors,
+		deterministic: [true, false, descending],
+		maximumBreadth: [1, 11, 12, 13, 14, 15],
+		safe: [false, true],
+	})
+	for (const { bigintArray, deterministic, maximumBreadth, safe } of cases) {
+		// Insert `z` before `a` so non-deterministic output differs from sorted output.
+		const value = Object.assign(bigintArray.from(new BigInt64Array(12)), { z: 1 }, { a: 2 })
+		const serialize = stringify.configure({ bigint: false, deterministic, maximumBreadth, safe })
+		const expected: Record<string, unknown> = {}
+		const keys = deterministic === true ? (['a', 'z'] as const) : (['z', 'a'] as const)
+		const visibleKeys = keys.slice(0, Math.max(0, maximumBreadth - 12))
+		for (const key of visibleKeys) {
+			expected[key] = value[key]
+		}
+
+		if (maximumBreadth < 14) {
+			expected['...'] = `${getItemCount(14 - maximumBreadth)} not stringified`
+		}
+
+		for (const space of [undefined, 2]) {
+			assert.equal(serialize(value, JSON_NULL, space), JSON.stringify(expected, JSON_NULL, space))
+		}
+	}
+
+	assert.end()
+})
+
+test('bigint typed array policy uses the intrinsic type', (assert) => {
+	class BigIntSubclass extends BigInt64Array {}
+	const foreign = runInNewContext('new BigUint64Array([1n, 2n])') as BigUint64Array
+	const subclass = new BigIntSubclass([1n, 2n])
+	const disguised = new BigInt64Array([1n, 2n])
+	Object.defineProperties(disguised, {
+		constructor: { value: Int32Array },
+		[Symbol.toStringTag]: { value: 'Int32Array' },
+	})
+	const serialize = stringify.configure({ bigint: false })
+	const strict = stringify.configure({ strict: true })
+	for (const value of [foreign, subclass, disguised]) {
+		for (const space of [undefined, 2]) {
+			assert.equal(serialize(value, JSON_NULL, space), '{}')
+			assert.throws(() => strict(value, JSON_NULL, space), {
+				message: 'Object can not safely be stringified. Received type bigint (1)',
+			})
+		}
+	}
+
+	assert.end()
+})
+
+test('toJSON accessors are read once', (assert) => {
+	const wrappers = [
+		(value: unknown) => value,
+		(value: unknown) => ({ item: value }),
+		(value: unknown) => [value],
+	]
+	const createInput = (inherited: boolean, wrap: (value: unknown) => unknown) => {
+		let reads = 0
+		const calls: Array<[boolean, string]> = []
+		const holder = Object.defineProperty({}, 'toJSON', {
+			get() {
+				reads++
+				function toJSON(this: unknown, key: string) {
+					calls.push([this === value, key])
+					return { value: reads }
+				}
+
+				return toJSON
+			},
+		})
+		const value: unknown = inherited ? Object.create(holder) : holder
+		return { calls, input: wrap(value), readCount: () => reads }
+	}
+
+	const cases = getCombinations({
+		inherited: [false, true],
+		mode: getModes(['item', 'value']),
+		safe: [false, true],
+		wrap: wrappers,
+	})
+	for (const { inherited, mode, safe, wrap } of cases) {
+		const { replacer, space } = mode
+		const native = createInput(inherited, wrap)
+		const actual = createInput(inherited, wrap)
+		const expected = nativeStringify(native.input, replacer, space)
+		assert.equal(stringify.configure({ safe })(actual.input, replacer, space), expected)
+		assert.equal(actual.readCount(), 1)
+		// The hook receives the original value and string key.
+		assert.same(actual.calls, native.calls)
+	}
+
+	assert.end()
+})
+
+test('cached toJSON hooks can have their own call property', (assert) => {
+	const toJSON = function (this: { value: number }, key: string) {
+		return [this.value, key]
+	}
+
+	// Shadowing `Function.prototype.call` must not affect the hook invocation.
+	Object.defineProperty(toJSON, 'call', { value: undefined })
+	const input = { toJSON, value: 1 }
+	for (const space of [undefined, 2]) {
+		for (const replacer of [undefined, ['value'], identityReplacer]) {
+			assert.equal(stringify(input, replacer, space), nativeStringify(input, replacer, space))
+		}
+	}
+
+	assert.end()
+})
+
+test('maximumDepth and maximumBreadth accept the default Infinity', (assert) => {
+	const input = { a: [1, 2, 3, { b: { c: [4, 5] } }], d: 6 }
+	const expected = stringify.configure({})(input)
+	assert.equal(stringify.configure({ maximumDepth: Infinity })(input), expected)
+	assert.equal(stringify.configure({ maximumBreadth: Infinity })(input), expected)
+	assert.equal(
+		stringify.configure({ maximumBreadth: Infinity, maximumDepth: Infinity })(input, JSON_NULL, 2),
+		stringify(input, JSON_NULL, 2),
+	)
+	for (const value of [-Infinity, NaN]) {
+		assert.throws(() => stringify.configure({ maximumDepth: value }))
+		assert.throws(() => stringify.configure({ maximumBreadth: value }))
+	}
+
+	assert.end()
+})
+
+test('safe mode escapes error messages from throwing getters', (assert) => {
+	const serializer = stringify.configure({ safe: true })
+	for (const message of ['Missing "token"', 'line\nbreak', 'path\\file', '\u{0}', '\u{D800}']) {
+		const input = {
+			get token(): never {
+				throw new Error(message)
+			},
+		}
+		const expected = `Error: Stringification failed (${message})`
+		const results = [
+			serializer(input),
+			serializer(input, JSON_NULL, 2),
+			serializer(input, ['token']),
+		]
+		for (const result of results) {
+			assert.equal(result, JSON.stringify(expected))
+			assert.equal(JSON.parse(result!), expected)
+		}
+
+		const replaced = serializer(input, identityReplacer)
+		assert.same(JSON.parse(replaced!), { token: expected })
+	}
+
+	assert.end()
+})
+
+test('short strings are escaped like JSON.stringify', (assert) => {
+	// Strings shorter than 10 code units are scanned with a loop instead of the regular expression.
+	for (const ending of [
+		'',
+		'a',
+		'"',
+		'\\',
+		'\n',
+		'\u{1F}',
+		'\u{7F}',
+		'\u{D7FF}',
+		'\u{D800}',
+		'\u{DFFF}',
+		'\u{E000}',
+	]) {
+		for (let length = 0; length <= 11; length++) {
+			const text = 'x'.repeat(Math.max(0, length - ending.length)) + ending
+			assert.equal(stringify(text), JSON.stringify(text))
+			assert.equal(stringify({ [text]: text }), JSON.stringify({ [text]: text }))
+		}
+	}
+
+	assert.end()
+})
+
+test('configured functions are assignable to the upstream StringifyFunction type', (assert) => {
+	const typed: StringifyFunction = stringify.configure({ deterministic: false })
+	const configured: Stringify = typed
+	assert.equal(configured({ value: 1 }), '{"value":1}')
+	assert.end()
+})
+
+function getItemCount(count: number): string {
+	return count === 1 ? '1 item' : `${count} items`
+}
 
 function assertCircularOutput(
 	assert: TestAssertions,
