@@ -2,11 +2,9 @@ import { cspellConfig } from '@kitschpatrol/cspell-config'
 
 export default cspellConfig({
 	words: [
-		'cesco',
 		'Daenerys',
 		'DFFF',
 		'dinklage',
-		'flobernd',
 		'Geyserville',
 		'Gorham',
 		'headey',
@@ -14,7 +12,6 @@ export default cspellConfig({
 		'Knowlton',
 		'Lannister',
 		'Meereen',
-		'prisis',
 		'Stringifier',
 		'Targaryen',
 		'Tyrion',
