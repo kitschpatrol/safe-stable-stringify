@@ -5,6 +5,8 @@ type UnknownFunction = (...args: unknown[]) => unknown
 type Comparator = (left: string, right: string) => number
 type ReplacerFunction = (this: unknown, key: string, value: unknown) => unknown
 type FailFunction = (value: unknown) => never
+// Safe mode reports strict typed-array failures as escaped error messages.
+type TypedArrayFailFunction = (value: unknown) => string
 type CircularError = { toString: () => never }
 type SerializedValue = CircularError | string | undefined
 type CircularValueFunction = (depth: number) => SerializedValue
@@ -44,6 +46,9 @@ export type Stringify = {
 	(value: unknown, replacer?: Replacer, space?: number | string): string | undefined
 }
 
+/** Alias of {@link Stringify} matching upstream's `StringifyFunction` type. */
+export type StringifyFunction = Stringify
+
 type DefaultStringify = Stringify & {
 	configure: typeof configure
 	default: DefaultStringify
@@ -78,7 +83,22 @@ function hasOwn(value: StringifyOptions, key: PropertyKey): boolean {
 }
 
 function stringifyString(value: string): string {
-	return value.length < NATIVE_ESCAPE_LENGTH && !STRING_ESCAPE_SEQUENCES.test(value)
+	const { length } = value
+	// A plain loop is faster than the regular expression for short strings.
+	if (length < 10) {
+		for (let index = 0; index < length; index++) {
+			// Escaping is decided per UTF-16 code unit, so lone surrogates are detected.
+			// eslint-disable-next-line unicorn/prefer-code-point
+			const code = value.charCodeAt(index)
+			if (code === 34 || code === 92 || code < 32 || (code >= 0xd8_00 && code <= 0xdf_ff)) {
+				return JSON.stringify(value)
+			}
+		}
+
+		return `"${value}"`
+	}
+
+	return length < NATIVE_ESCAPE_LENGTH && !STRING_ESCAPE_SEQUENCES.test(value)
 		? `"${value}"`
 		: JSON.stringify(value)
 }
@@ -141,7 +161,8 @@ function wrapInQuotes(value: unknown): string {
 	return `"${String(value)}"`
 }
 
-function stringifyFloat(value: number, fail: FailFunction | undefined): string {
+function stringifyFloat(value: bigint | number, fail: TypedArrayFailFunction | undefined): string {
+	// Bigint entries are never finite numbers, so they are always routed to `fail`.
 	return Number.isFinite(value) ? String(value) : fail ? fail(value) : 'null'
 }
 
@@ -150,17 +171,23 @@ function stringifyTypedArray(
 	separator: string,
 	maximumBreadth: number,
 	bigint: 'string' | boolean,
-	fail: FailFunction | undefined,
+	fail: TypedArrayFailFunction | undefined,
 	type: string,
 ): string {
 	const breadth = Math.min(array.length, maximumBreadth)
 	const whitespace = separator === ',' ? '' : ' '
+	const isBigIntDisabled = bigint === false && type.startsWith('Big')
 
 	// Floating-point arrays can contain non-finite values, which JSON represents as `null`.
-	if (type.startsWith('Float')) {
-		let result = `"0":${whitespace}${stringifyFloat(array[0] as number, fail)}`
+	// Disabled bigint entries are omitted or reported through strict mode.
+	if (isBigIntDisabled || type.startsWith('Float')) {
+		if (isBigIntDisabled && fail === undefined) {
+			return ''
+		}
+
+		let result = `"0":${whitespace}${stringifyFloat(array[0]!, fail)}`
 		for (let index = 1; index < breadth; index++) {
-			result += `${separator}"${index}":${whitespace}${stringifyFloat(array[index] as number, fail)}`
+			result += `${separator}"${index}":${whitespace}${stringifyFloat(array[index]!, fail)}`
 		}
 
 		return result
@@ -288,7 +315,8 @@ function getPositiveIntegerOption(
 			throw new TypeError(`The "${key}" argument must be of type number`)
 		}
 
-		if (!Number.isInteger(value)) {
+		// Infinity is the documented default, so it is accepted as well.
+		if (value !== Infinity && !Number.isInteger(value)) {
 			throw new TypeError(`The "${key}" argument must be an integer`)
 		}
 
@@ -386,7 +414,10 @@ function makeSafe<T extends (...args: never[]) => unknown>(method: T, name?: str
 			// Upstream invokes safe replacers without a receiver.
 			return method(...input)
 		} catch (error) {
-			return name === undefined ? `"${getErrorMessage(error, name)}"` : getErrorMessage(error, name)
+			// Serialized error messages are escaped so they always produce valid JSON.
+			return name === undefined
+				? stringifyString(getErrorMessage(error, name))
+				: getErrorMessage(error, name)
 		}
 	}
 
@@ -400,7 +431,6 @@ function makeSafe<T extends (...args: never[]) => unknown>(method: T, name?: str
  * Create a safe, stable stringify function with the supplied options.
  */
 export function configure(options?: StringifyOptions): Stringify {
-	type ToJson = { toJSON: (key: string) => unknown }
 	type FunctionReplacerSerializer = (
 		key: string,
 		parent: unknown,
@@ -451,14 +481,16 @@ export function configure(options?: StringifyOptions): Stringify {
 	const maximumDepth = getPositiveIntegerOption(normalizedOptions, 'maximumDepth')
 	const maximumBreadth = getPositiveIntegerOption(normalizedOptions, 'maximumBreadth')
 	const isSafe = getBooleanOption(normalizedOptions, 'safe', false)
+	// Safe mode replaces strict typed-array failures with escaped error messages.
+	const failTypedArray: TypedArrayFailFunction | undefined =
+		isSafe && fail ? makeSafe(fail as TypedArrayFailFunction) : fail
 
-	// Calls `toJSON` with the string key required by the native JSON API. Array indexes are
-	// passed as numbers and only converted to strings when a `toJSON` method needs them.
-	const callToJson = (value: ToJson, key: number | string): unknown => {
+	// Calls a `toJSON` hook that has already been read from `value`, so accessors run once.
+	// The string key required by the native JSON API is passed; array indexes are passed as
+	// numbers and only converted to strings when a `toJSON` method needs them.
+	const callToJson = (toJson: UnknownFunction, value: unknown, key: number | string): unknown => {
 		const jsonKey = typeof key === 'number' ? String(key) : key
-		return isSafe
-			? callSafe(value.toJSON as UnknownFunction, value, jsonKey)
-			: value.toJSON(jsonKey)
+		return isSafe ? callSafe(toJson, value, jsonKey) : Reflect.apply(toJson, value, [jsonKey])
 	}
 
 	let stringifyPrimitive: PrimitiveSerializer = (value) => {
@@ -513,12 +545,11 @@ export function configure(options?: StringifyOptions): Stringify {
 	) => {
 		let value = (parent as Record<string, unknown>)[key]
 
-		if (
-			typeof value === 'object' &&
-			value &&
-			typeof (value as { toJSON?: unknown }).toJSON === 'function'
-		) {
-			value = callToJson(value as ToJson, key)
+		if (typeof value === 'object' && value) {
+			const toJson = (value as { toJSON?: unknown }).toJSON
+			if (typeof toJson === 'function') {
+				value = callToJson(toJson as UnknownFunction, value, key)
+			}
 		}
 
 		value = replacer.call(parent, key, value)
@@ -661,8 +692,9 @@ export function configure(options?: StringifyOptions): Stringify {
 			return 'null'
 		}
 
-		if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
-			const jsonValue = callToJson(value as ToJson, key)
+		const toJson = (value as { toJSON?: unknown }).toJSON
+		if (typeof toJson === 'function') {
+			const jsonValue = callToJson(toJson as UnknownFunction, value, key)
 			if (typeof jsonValue !== 'object') {
 				return stringifyPrimitive(jsonValue)
 			}
@@ -770,8 +802,9 @@ export function configure(options?: StringifyOptions): Stringify {
 			return 'null'
 		}
 
-		if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
-			const jsonValue = callToJson(value as ToJson, key)
+		const toJson = (value as { toJSON?: unknown }).toJSON
+		if (typeof toJson === 'function') {
+			const jsonValue = callToJson(toJson as UnknownFunction, value, key)
 			// Prevent calling `toJSON` again.
 			if (typeof jsonValue !== 'object') {
 				return stringifyPrimitive(jsonValue)
@@ -850,10 +883,18 @@ export function configure(options?: StringifyOptions): Stringify {
 		const typedArrayType = getTypedArrayType(value)
 		if (typedArrayType !== undefined) {
 			const typedArray = value as NumericArray
-			result += stringifyTypedArray(typedArray, join, maximumBreadth, bigint, fail, typedArrayType)
+			result += stringifyTypedArray(
+				typedArray,
+				join,
+				maximumBreadth,
+				bigint,
+				failTypedArray,
+				typedArrayType,
+			)
 			keys = keys.slice(typedArray.length)
 			maximumPropertiesToStringify -= typedArray.length
-			separator = join
+			// Omitted bigint entries leave no preceding value to separate.
+			separator = result === '' ? '' : join
 		}
 
 		if (deterministic !== false) {
@@ -895,8 +936,9 @@ export function configure(options?: StringifyOptions): Stringify {
 			return 'null'
 		}
 
-		if (typeof (value as { toJSON?: unknown }).toJSON === 'function') {
-			const jsonValue = callToJson(value as ToJson, key)
+		const toJson = (value as { toJSON?: unknown }).toJSON
+		if (typeof toJson === 'function') {
+			const jsonValue = callToJson(toJson as UnknownFunction, value, key)
 			// Prevent calling `toJSON` again.
 			if (typeof jsonValue !== 'object') {
 				return stringifyPrimitive(jsonValue)
@@ -964,10 +1006,18 @@ export function configure(options?: StringifyOptions): Stringify {
 		const typedArrayType = hasLength ? getTypedArrayType(value) : undefined
 		if (typedArrayType !== undefined) {
 			const typedArray = value as NumericArray
-			result += stringifyTypedArray(typedArray, ',', maximumBreadth, bigint, fail, typedArrayType)
+			result += stringifyTypedArray(
+				typedArray,
+				',',
+				maximumBreadth,
+				bigint,
+				failTypedArray,
+				typedArrayType,
+			)
 			keys = keys.slice(typedArray.length)
 			maximumPropertiesToStringify -= typedArray.length
-			separator = ','
+			// Omitted bigint entries leave no preceding value to separate.
+			separator = result === '' ? '' : ','
 		}
 
 		if (deterministic !== false) {

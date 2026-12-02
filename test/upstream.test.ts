@@ -75,20 +75,6 @@ const scenarios = [
 	},
 	{
 		create() {
-			let reads = 0
-			return {
-				child: {
-					get toJSON() {
-						reads++
-						return () => reads
-					},
-				},
-			}
-		},
-		name: 'toJSON accessors',
-	},
-	{
-		create() {
 			return {
 				child: {
 					get value() {
@@ -169,6 +155,32 @@ test.each(scenarios)('$name match upstream in every mode', (scenario) => {
 				const expected = serialize(upstream.configure(config), create, replacer, space)
 				const actual = serialize(configure(config), create, replacer, space)
 				expect(actual).toEqual(expected)
+			}
+		}
+	}
+})
+
+// Upstream 3.0.2 reads `toJSON` accessors once, but the latest published upstream
+// release (3.0.1) still reads them twice. Pin the 3.0.2 result until it is published.
+test('toJSON accessors are read once like upstream 3.0.2 in every mode', () => {
+	for (const config of options) {
+		for (const replacer of [undefined, (_key: string, value: unknown) => value, keys]) {
+			for (const space of [undefined, 2]) {
+				const create = () => {
+					let reads = 0
+					return {
+						child: {
+							get toJSON() {
+								reads++
+								return () => reads
+							},
+						},
+					}
+				}
+
+				expect(serialize(configure(config), create, replacer, space)).toEqual({
+					value: JSON.stringify({ child: 1 }, undefined, space),
+				})
 			}
 		}
 	}
