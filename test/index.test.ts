@@ -28,6 +28,15 @@ const SAFE_PATTERN = /safe/v
 const UNICODE_ESCAPE_PATTERN = /\\u/gv
 const STRICT_FAILURE_PATTERN = /Object can not safely be stringified/v
 const STRICT_BIGINT_PATTERN = /Received type bigint \(1\)/v
+const NULL_CHARACTER = '\u{0}'
+const LAST_CONTROL_CHARACTER = '\u{1F}'
+const DELETE_CHARACTER = '\u{7F}'
+const LAST_CODE_UNIT_BEFORE_SURROGATES = '\u{D7FF}'
+const LONE_HIGH_SURROGATE = '\u{D800}'
+const LONE_LOW_SURROGATE = '\u{DFFF}'
+const FIRST_CODE_UNIT_AFTER_SURROGATES = '\u{E000}'
+const GRINNING_FACE_EMOJI = '\u{1F600}'
+const LATIN_CAPITAL_A_WITH_MACRON = '\u{100}'
 const JSON_NULL = getJsonNull()
 
 function getJsonNull(): NullValue {
@@ -1917,10 +1926,10 @@ vitestTest(
 					'"',
 					'\\',
 					'\n',
-					'\u{D800}',
-					'\u{DFFF}',
-					'\u{1F600}',
-					'\u{100}',
+					LONE_HIGH_SURROGATE,
+					LONE_LOW_SURROGATE,
+					GRINNING_FACE_EMOJI,
+					LATIN_CAPITAL_A_WITH_MACRON,
 				]) {
 					const text = 'x'.repeat(Math.max(0, length - ending.length)) + ending
 					const cases = [text, [text], { [text]: text }].flatMap((input) =>
@@ -1992,6 +2001,8 @@ test('floating typed arrays retain their intrinsic type', (assert) => {
 	const subclass = new FloatSubclass([1, -Infinity])
 	const disguised = new Float32Array([1, NaN])
 	Object.defineProperties(disguised, {
+		// The descriptor is checked against Object.prototype.constructor; nothing is stringified here.
+		// eslint-disable-next-line ts/no-base-to-string
 		constructor: { value: Int32Array },
 		[Symbol.toStringTag]: { value: 'Int32Array' },
 	})
@@ -2148,6 +2159,8 @@ test('bigint typed array policy uses the intrinsic type', (assert) => {
 	const subclass = new BigIntSubclass([1n, 2n])
 	const disguised = new BigInt64Array([1n, 2n])
 	Object.defineProperties(disguised, {
+		// The descriptor is checked against Object.prototype.constructor; nothing is stringified here.
+		// eslint-disable-next-line ts/no-base-to-string
 		constructor: { value: Int32Array },
 		[Symbol.toStringTag]: { value: 'Int32Array' },
 	})
@@ -2245,7 +2258,13 @@ test('maximumDepth and maximumBreadth accept the default Infinity', (assert) => 
 
 test('safe mode escapes error messages from throwing getters', (assert) => {
 	const serializer = stringify.configure({ safe: true })
-	for (const message of ['Missing "token"', 'line\nbreak', 'path\\file', '\u{0}', '\u{D800}']) {
+	for (const message of [
+		'Missing "token"',
+		'line\nbreak',
+		'path\\file',
+		NULL_CHARACTER,
+		LONE_HIGH_SURROGATE,
+	]) {
 		const input = {
 			get token(): never {
 				throw new Error(message)
@@ -2277,12 +2296,12 @@ test('short strings are escaped like JSON.stringify', (assert) => {
 		'"',
 		'\\',
 		'\n',
-		'\u{1F}',
-		'\u{7F}',
-		'\u{D7FF}',
-		'\u{D800}',
-		'\u{DFFF}',
-		'\u{E000}',
+		LAST_CONTROL_CHARACTER,
+		DELETE_CHARACTER,
+		LAST_CODE_UNIT_BEFORE_SURROGATES,
+		LONE_HIGH_SURROGATE,
+		LONE_LOW_SURROGATE,
+		FIRST_CODE_UNIT_AFTER_SURROGATES,
 	]) {
 		for (let length = 0; length <= 11; length++) {
 			const text = 'x'.repeat(Math.max(0, length - ending.length)) + ending
@@ -2296,6 +2315,8 @@ test('short strings are escaped like JSON.stringify', (assert) => {
 
 test('configured functions are assignable to the upstream StringifyFunction type', (assert) => {
 	const typed: StringifyFunction = stringify.configure({ deterministic: false })
+	// The annotation is the assertion: StringifyFunction must stay assignable to Stringify.
+	// eslint-disable-next-line ts/no-unnecessary-type-annotations
 	const configured: Stringify = typed
 	assert.equal(configured({ value: 1 }), '{"value":1}')
 	assert.end()
@@ -2549,7 +2570,7 @@ test('primitive values preserve their formatting in every mode', (assert) => {
 		'',
 		'text',
 		'\n"\\',
-		'\u{D800}',
+		LONE_HIGH_SURROGATE,
 		JSON_NULL,
 		undefined,
 		true,

@@ -52,7 +52,7 @@
 	},
 	"devDependencies": {
 		"@arethetypeswrong/core": "^0.18.5",
-		"@kitschpatrol/shared-config": "^8.15.0",
+		"@kitschpatrol/shared-config": "^8.16.0",
 		"@types/node": "~20.19.43",
 		"bumpp": "^12.3.0",
 		"fast-json-stable-stringify": "^2.1.0",
@@ -65,11 +65,11 @@
 		"publint": "^0.3.25",
 		"safe-stable-stringify": "^3.0.1",
 		"shx": "^0.4.0",
-		"tsdown": "^0.23.7",
+		"tsdown": "^0.23.13",
 		"typescript": "~6.0.3",
 		"vitest": "^5.1.2"
 	},
-	"packageManager": "pnpm@12.25.1",
+	"packageManager": "pnpm@12.31.0",
 	"engines": {
 		"node": "^20.19.0 || ^22.0.0 || ^24.0.0 || >=26.0.0"
 	},
