@@ -35,7 +35,7 @@ jobs:
           cache: 'pnpm'
 
       - name: Tend fork
-        uses: kitschpatrol/github-action-fork-tender@aeb7744fb207e079b478370bd3db92ad438e4bc6 # v1.1.2
+        uses: kitschpatrol/github-action-fork-tender@ed95ce24bc443a99635be0f87aa27fdbceff8bd1 # v1.1.3
         with:
           max-turns: 400
         env:
