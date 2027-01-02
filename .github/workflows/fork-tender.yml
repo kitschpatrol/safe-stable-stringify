@@ -29,13 +29,13 @@ jobs:
         uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
 
       - name: Setup Node.js
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 24
           cache: 'pnpm'
 
       - name: Tend fork
-        uses: kitschpatrol/github-action-fork-tender@3f1c829a128587a658a7492e70aae2bb11498976 # v1.1.1
+        uses: kitschpatrol/github-action-fork-tender@aeb7744fb207e079b478370bd3db92ad438e4bc6 # v1.1.2
         with:
           max-turns: 400
         env:
